@@ -6,6 +6,14 @@ import java.util.UUID;
 
 public record CreateReconciliationRunRequest(
         @NotNull UUID settlementImportId,
-        @NotNull UUID bankImportId
+        @NotNull UUID bankImportId,
+        UUID paymentImportId
 ) {
+
+    public CreateReconciliationRunRequest(
+            UUID settlementImportId,
+            UUID bankImportId
+    ) {
+        this(settlementImportId, bankImportId, null);
+    }
 }

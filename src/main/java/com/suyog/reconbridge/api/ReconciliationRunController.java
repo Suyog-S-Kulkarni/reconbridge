@@ -45,15 +45,11 @@ public class ReconciliationRunController {
             ) String idempotencyKey,
             @AuthenticationPrincipal Jwt jwt
     ) {
-        /*
-         * required=false lets the application return our consistent
-         * INVALID_IDEMPOTENCY_KEY problem response for a missing header.
-         * The application service still requires a valid key.
-         */
         RunCreationResult result = creationService.create(
                 tenantId(jwt),
                 jwt.getSubject(),
                 idempotencyKey,
+                request.paymentImportId(),
                 request.settlementImportId(),
                 request.bankImportId()
         );
@@ -88,8 +84,6 @@ public class ReconciliationRunController {
     }
 
     private UUID tenantId(Jwt jwt) {
-        return UUID.fromString(
-                jwt.getClaimAsString("tenant_id")
-        );
+        return UUID.fromString(jwt.getClaimAsString("tenant_id"));
     }
 }

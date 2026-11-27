@@ -33,11 +33,49 @@ public class IdempotentReconciliationRunService {
         this.requests = requests;
     }
 
+    // Preserves existing two-source Java callers.
     @Transactional(isolation = Isolation.REPEATABLE_READ)
     public RunCreationResult create(
             UUID tenantId,
             String createdBy,
             String idempotencyKey,
+            UUID settlementImportId,
+            UUID bankImportId
+    ) {
+        return createInternal(
+                tenantId,
+                createdBy,
+                idempotencyKey,
+                null,
+                settlementImportId,
+                bankImportId
+        );
+    }
+
+    @Transactional(isolation = Isolation.REPEATABLE_READ)
+    public RunCreationResult create(
+            UUID tenantId,
+            String createdBy,
+            String idempotencyKey,
+            UUID paymentImportId,
+            UUID settlementImportId,
+            UUID bankImportId
+    ) {
+        return createInternal(
+                tenantId,
+                createdBy,
+                idempotencyKey,
+                paymentImportId,
+                settlementImportId,
+                bankImportId
+        );
+    }
+
+    private RunCreationResult createInternal(
+            UUID tenantId,
+            String createdBy,
+            String idempotencyKey,
+            UUID paymentImportId,
             UUID settlementImportId,
             UUID bankImportId
     ) {
@@ -62,6 +100,7 @@ public class IdempotentReconciliationRunService {
         }
 
         String requestHash = fingerprint(
+                paymentImportId,
                 settlementImportId,
                 bankImportId
         );
@@ -82,6 +121,7 @@ public class IdempotentReconciliationRunService {
             );
         }
 
+        // Retrieve the original snapshot before running any matching.
         if (claim.runId() != null) {
             StoredReconciliationRun existing = runs.get(
                     tenantId,
@@ -91,16 +131,25 @@ public class IdempotentReconciliationRunService {
             return new RunCreationResult(existing, false);
         }
 
-        /*
-         * ReconciliationRunService is a separate Spring bean.
-         * Its REQUIRED transaction joins this transaction.
-         */
-        StoredReconciliationRun created = runs.create(
-                tenantId,
-                createdBy,
-                settlementImportId,
-                bankImportId
-        );
+        // These calls cross a Spring bean boundary and join this transaction.
+        StoredReconciliationRun created;
+
+        if (paymentImportId == null) {
+            created = runs.create(
+                    tenantId,
+                    createdBy,
+                    settlementImportId,
+                    bankImportId
+            );
+        } else {
+            created = runs.createThreeSource(
+                    tenantId,
+                    createdBy,
+                    paymentImportId,
+                    settlementImportId,
+                    bankImportId
+            );
+        }
 
         requests.complete(
                 tenantId,
@@ -126,29 +175,35 @@ public class IdempotentReconciliationRunService {
     }
 
     private String fingerprint(
+            UUID paymentImportId,
             UUID settlementImportId,
             UUID bankImportId
     ) {
-        /*
-         * Canonical UUID values make JSON whitespace and property order
-         * irrelevant. The prefix identifies this request contract.
-         *
-         * Do not include the current matching-rule version here:
-         * a retry after a deployment must still retrieve the original run.
-         * That run already contains the rule version used to create it.
-         */
-        String canonicalRequest =
-                "CREATE_RECONCILIATION_RUN_V1\n"
-                        + settlementImportId
-                        + "\n"
-                        + bankImportId;
+        String canonicalRequest;
 
+        if (paymentImportId == null) {
+            // Preserve the original bytes exactly, including no final newline.
+            canonicalRequest =
+                    "CREATE_RECONCILIATION_RUN_V1\n"
+                            + settlementImportId
+                            + "\n"
+                            + bankImportId;
+        } else {
+            canonicalRequest =
+                    "CREATE_RECONCILIATION_RUN_V2\n"
+                            + paymentImportId
+                            + "\n"
+                            + settlementImportId
+                            + "\n"
+                            + bankImportId;
+        }
+
+        // Actor and current matching-rule version deliberately do not
+        // participate: a retry must retrieve the original saved run.
         try {
             byte[] digest = MessageDigest.getInstance("SHA-256")
                     .digest(
-                            canonicalRequest.getBytes(
-                                    StandardCharsets.UTF_8
-                            )
+                            canonicalRequest.getBytes(StandardCharsets.UTF_8)
                     );
 
             return HexFormat.of().formatHex(digest);
