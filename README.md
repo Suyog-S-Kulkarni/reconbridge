@@ -6,7 +6,7 @@ ReconBridge is a Java 21 and Spring Boot backend portfolio project that reconcil
 
 The domain layer also supports internal-payment-to-settlement matching and combined two-pass reports. Persistent internal-payment ingestion is still planned; the current stored-run API reconciles settlement and bank imports.
 
-**Current scope:** CSV upload and processing, persisted reconciliation runs, run history and unresolved-result queries, exception-case opening and claiming, investigation notes, and paginated case and note queries. Resolution proposals and independent approval are next.
+**Current scope:** CSV upload and processing, persisted reconciliation runs, run history and unresolved-result queries, exception-case opening and claiming, investigation notes, and paginated case and note queries. Resolution proposals, independent approval/rejection, proposal history, and a pending approval queue are also available.
 
 ## Contents
 
@@ -32,7 +32,7 @@ The domain layer also supports internal-payment-to-settlement matching and combi
 
 A successful payment does not prove that the expected settlement reached the bank. Fees, missing records, duplicate references, delayed credits, currency differences, and incorrect amounts can produce discrepancies between systems.
 
-ReconBridge compares payment evidence with processor settlement lines, then compares settlement batch totals with bank credits. Matching reports explain discrepancies and preserve ambiguous candidates. Exception cases let analysts claim discrepancies and record investigation notes. Resolution proposals, independent approval, and a complete decision audit trail are planned.
+ReconBridge compares payment evidence with processor settlement lines, then compares settlement batch totals with bank credits. Matching reports explain discrepancies and preserve ambiguous candidates. Exception cases let analysts claim discrepancies and record investigation notes. Assigned analysts can propose resolutions; independent approvers approve or reject them. Proposal and decision records preserve investigation history without rewriting the original reconciliation evidence.
 
 ### Example
 
@@ -58,8 +58,9 @@ ReconBridge compares payment evidence with processor settlement lines, then comp
 | Atomic saved reconciliation runs and request idempotency | Implemented |
 | Paginated run history and unresolved-result queries | Implemented |
 | Exception-case opening, retrieval, claiming, and investigation notes | Implemented |
-| Paginated case listing, assignment/status filters, and note history | Added in the latest milestone; confirm with the local test suite |
-| Resolution proposals and independent approval | Next milestone |
+| Paginated case listing, assignment/status filters, and note history | Implemented |
+| Resolution proposals, independent approval/rejection, and decision history | Implemented |
+| Paginated proposal history and approver pending queue | Added in the latest milestone; rerun focused and full tests locally |
 | Persisted internal-payment ingestion and stored three-source reconciliation | Planned |
 | Automatic recovery, transactional outbox, Kafka, and Kubernetes | Planned |
 
@@ -99,7 +100,10 @@ flowchart TD
     F --> I["ANALYST creates an idempotent reconciliation run"]
     I --> J["Stored report and unresolved results"]
     J --> K["Open and claim an exception case"]
-    K --> L["Record and review investigation notes"]
+    K --> L["Record notes and submit a proposal"]
+    L --> M["Independent approver decision"]
+    M -->|Approve| N["RESOLVED"]
+    M -->|Reject| K
 ```
 
 Failure transitions are attempted only while the worker still owns the expected import version. A stale worker must not overwrite newer state. File reading and parsing occur outside the short database transactions used for claiming and completion.
@@ -310,6 +314,28 @@ The preview is bounded to protect memory use. It is not an unbounded, background
 - Responses include `items`, `page`, `size`, `totalElements`, and `totalPages`.
 - Reads do not advance the case version. A missing/foreign case returns `404`; an existing case with no notes returns an empty page.
 
+### Resolution proposals and independent decisions
+
+- Only the assigned analyst can submit a proposal for an `IN_REVIEW` case.
+- Submission atomically inserts a `PENDING` proposal and moves the case to `AWAITING_APPROVAL`.
+- Types: `DATA_CORRECTION_CONFIRMED`, `TIMING_DIFFERENCE_CONFIRMED`, `ACCEPTED_VARIANCE`.
+- A different authenticated subject with `APPROVER` authority must decide. Holding both roles does not permit self-approval or self-rejection.
+- Approval moves the case to `RESOLVED`; rejection returns it to `IN_REVIEW`, allowing a revised proposal.
+- Case-version checks prevent stale decisions. Database constraints permit at most one pending proposal per case.
+- Case state and proposal decision commit atomically. Failure rolls back both writes.
+- Proposal history retains approved/rejected records and orders by proposal time descending, then ID descending.
+- The pending queue contains tenant-owned `PENDING` proposals on `AWAITING_APPROVAL` cases, excluding the current subject's own proposals. It is restricted to `APPROVER`.
+- Queue items include `proposalId`, `caseId`, and `caseVersion`. A queue read does not reserve a case; decisions still validate the version.
+- Approval records a resolution decision; it does not transfer money, alter source evidence, or turn a saved mismatch into a matched result.
+
+```mermaid
+stateDiagram-v2
+    OPEN --> IN_REVIEW: Analyst claims
+    IN_REVIEW --> AWAITING_APPROVAL: Assigned analyst proposes
+    AWAITING_APPROVAL --> RESOLVED: Different approver approves
+    AWAITING_APPROVAL --> IN_REVIEW: Different approver rejects
+```
+
 ## Design patterns and data structures
 
 | Technique | Where it is used |
@@ -352,6 +378,12 @@ Base URL: `http://localhost:8083`
 | POST | `/api/exception-cases/{caseId}/claim` | `ANALYST`; claim an open case |
 | POST | `/api/exception-cases/{caseId}/notes` | Assigned `ANALYST`; add a note |
 | GET | `/api/exception-cases/{caseId}/notes` | Read roles; paginated note history |
+| POST | `/api/exception-cases/{caseId}/proposals` | Assigned `ANALYST`; submit proposal, `201` |
+| GET | `/api/exception-cases/{caseId}/proposals` | Read roles; paginated proposal history |
+| GET | `/api/exception-cases/{caseId}/proposals/{proposalId}` | Read roles; retrieve proposal |
+| POST | `/api/exception-cases/{caseId}/proposals/{proposalId}/approve` | Independent `APPROVER`; `200` |
+| POST | `/api/exception-cases/{caseId}/proposals/{proposalId}/reject` | Independent `APPROVER`; `200` |
+| GET | `/api/resolution-proposals/pending` | `APPROVER`; tenant queue excluding own proposals |
 
 Use `Authorization: Bearer <access-token>` on protected endpoints. Obtain a fresh token when it expires. Never commit tokens, passwords, or client secrets.
 
@@ -493,6 +525,47 @@ GET {{baseUrl}}/api/exception-cases/{{exceptionCaseId}}/notes?page=0&size=20
 
 Use the claiming analyst's token for `assignedToMe=true`. An empty result may simply mean that the signed-in user has no assigned cases.
 
+### Submit, inspect, and decide a proposal
+
+Submit as the assigned analyst using the latest case version:
+
+```http
+POST {{baseUrl}}/api/exception-cases/{{exceptionCaseId}}/proposals
+```
+
+```json
+{
+  "expectedVersion": {{caseVersion}},
+  "resolutionType": "TIMING_DIFFERENCE_CONFIRMED",
+  "rationale": "Synthetic example: reviewed evidence supports a timing difference."
+}
+```
+
+Capture `proposal.id` as `proposalId` and `exceptionCase.version` as `caseVersion`.
+
+```http
+GET {{baseUrl}}/api/exception-cases/{{exceptionCaseId}}/proposals?page=0&size=20
+GET {{baseUrl}}/api/resolution-proposals/pending?page=0&size=20
+POST {{baseUrl}}/api/exception-cases/{{exceptionCaseId}}/proposals/{{proposalId}}/approve
+```
+
+Use a separate Tenant A approver for the queue and decision. Approval body:
+
+```json
+{
+  "expectedVersion": {{caseVersion}},
+  "comment": "Independently reviewed the evidence and approved the resolution."
+}
+```
+
+Use `/reject` with a meaningful comment to return the case to investigation. Refresh the case version before a new proposal. An empty queue is valid when all eligible proposals have been decided or were proposed by the current user.
+
+### Reusable Postman assets
+
+Import [the collection](postman/ReconBridge.postman_collection.json) and [the blank environment template](postman/ReconBridge.local.postman_environment.json). Follow [the setup guide](postman/SETUP.md).
+
+The collection uses separate importer, analyst, approver, auditor, and optional dual-role/other-tenant token variables. It captures IDs and versions only after expected successful responses. Upload file selections and live tokens must be supplied locally. Approval and rejection are alternative branches; do not blindly run all folders together.
+
 ## CSV contracts
 
 ### Processor settlements
@@ -539,6 +612,7 @@ erDiagram
     RECONCILIATION_RUN ||--o| RECONCILIATION_RUN_REQUEST : linked_by_service
     RECONCILIATION_RUN_ITEM ||--o| EXCEPTION_CASE : investigated_by
     EXCEPTION_CASE ||--o{ INVESTIGATION_NOTE : records
+    EXCEPTION_CASE ||--o{ RESOLUTION_PROPOSAL : proposes
 ```
 
 This is a logical relationship view. Composite foreign keys carry tenant identity. The request-to-run one-to-one relationship is maintained by the application flow; the foreign key alone does not make `run_id` unique. A persisted settlement batch requires valid lines through domain/service validation, not merely through its foreign key.
@@ -546,6 +620,7 @@ This is a logical relationship view. Composite foreign keys carry tenant identit
 | Table | Purpose |
 | --- | --- |
 | `tenant` | Provisioned tenant identities |
+| `resolution_proposal` | Resolution rationale, proposer, status, independent decision and timestamps |
 | `import_batch` | Source metadata, fingerprint, lifecycle status, row count, and optimistic version |
 | `import_uploaded_file` | Server-owned file reference, SHA-256 hash, and size |
 | `settlement_batch` | Import-scoped settlement batch totals and matching keys |
@@ -560,6 +635,8 @@ This is a logical relationship view. Composite foreign keys carry tenant identit
 Flyway evolves this schema through versioned migrations. Inspect the repository's migration directory for authoritative filenames and versions; never edit an already-applied migration to introduce a new feature.
 
 Payment references are indexed rather than globally unique. Source IDs may repeat in different imports, so reconciliation explicitly selects imports. Case uniqueness is per stored run item; it does not deduplicate the same business discrepancy across different runs.
+
+V8 adds resolution proposals and extends the case lifecycle. V9 adds the pending-proposal query index. Keep applied migrations unchanged.
 
 ## Local configuration
 
@@ -721,11 +798,13 @@ Coverage spans:
 - Reconciliation preview, saved snapshots, request idempotency, and concurrent requests.
 - Paginated run history, unresolved filters, and stable ordering.
 - Case creation, claiming, expected versions, author restrictions, and atomic note writes.
-- Latest case-query tests: pagination, assignment/status filters, note ordering, empty results, tenant boundaries, and authorization.
+- Case-query tests: pagination, assignment/status filters, note ordering, empty results, tenant boundaries, and authorization.
+
+Proposal tests cover lifecycle guards, separation of duties, rollback, stale decisions, tenant isolation, history pagination, and queue filtering.
 
 Database integration tests require the test MySQL schema and credentials. HTTP security integration tests mock JWT decoding; Postman checks with real Keycloak tokens verify the manual authentication flow separately.
 
-The latest case-query milestone must pass its focused tests and the complete suite before it is treated as locally verified. A successful earlier build does not validate newly added code.
+The reviewed archive contains passing reports for 333 tests. Those are historical reports, not a new test run. Rerun `ResolutionProposalQueryIntegrationTest` and the full suite for the latest query milestone; do not infer its result from older totals.
 
 MockMvc tests do not establish the real servlet container's multipart limit enforcement. Verify that separately through an actual HTTP upload.
 
@@ -739,19 +818,19 @@ MockMvc tests do not establish the real servlet container's multipart limit enfo
 - Parsers and reconciliation retain bounded data in memory; this is not a large-scale streaming processing system.
 - Offset pagination has deterministic ordering for unchanged data, but separate page requests do not share a snapshot. Concurrent inserts can shift page boundaries.
 - Investigation notes and creator metadata provide traceability, not a complete tamper-evident audit system.
-- Resolution proposals, independent approval, and final resolution transitions remain planned.
+- Decision history is persisted, but a general append-only, tamper-evident audit event system is not implemented.
 - Kafka, transactional outbox, Testcontainers, CI deployment automation, and Kubernetes are not implemented capabilities.
 - No live bank integration or payment initiation is implemented.
 
 ## Roadmap
 
-1. Implement resolution proposals by the assigned analyst, then approval/rejection by a different authenticated user with `APPROVER` authority.
-2. Persist decision history and enforce optimistic versions and separation of duties, including when one user holds multiple roles.
-3. Add processing-error history, safe retry/recovery, and orphan-file handling.
-4. Add internal-payment ingestion and stored reconciliation across all three evidence sources.
-5. Introduce transactional outbox delivery and Kafka, with duplicate-delivery and failure-recovery tests.
-6. Add reproducible container setup, Testcontainers, CI, observability, and a documented demonstration.
-7. Add Kubernetes deployment and recovery exercises after processing and storage support multiple instances.
+1. Finish local regression verification and keep the README/Postman assets synchronized with the API.
+2. Persist internal-payment ingestion: CSV contract, validation, migration, atomic completion, and source dispatch.
+3. Save three-source reconciliation runs using payment, settlement, and bank evidence.
+4. Add persisted processing-error history, safe retry/recovery, and orphan-file handling.
+5. Introduce a transactional outbox and Kafka with duplicate-delivery and recovery tests.
+6. Add reproducible containers, Testcontainers, CI, and observability.
+7. Add Kubernetes deployment exercises after processing and storage support multiple instances.
 
 ## Project documentation
 
